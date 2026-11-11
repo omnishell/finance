@@ -1,0 +1,1211 @@
+#! /bin/bash
+
+__finance__() {
+
+    __finance__.__help__() {
+        cat >&2 << 'EOF'
+ABOUT:
+    omni finance manager
+
+USAGE:
+    finance <command> [subcommand] [args]
+
+COMMANDS:
+    profile  ls | new <profile> [-d <desc>] | rm <profile> | use <profile>
+    type     ls [-p <prof>] | new <type> | rm <type> | use <type> -p <prof>
+    entrada  new <val> -p <prof> -t <type> [-m <msg>] [-d <date>]
+             ls  [-p <prof>] [-l <N>] [-d <date>] [--from <dt>] [--to <dt>] [-t <type>] [-q <str>]
+             rm  <id> [-p <prof>]
+             rec new <name> -p <prof> -v <val> -i <N><d|m|y> [--from <dt>] [--to <dt>] [-t <type>] [-m <msg>]
+             rec ls [-p <prof>] | rm <name|id> [-p <prof>]
+    saida    new | ls | rm | rec ... (alias: gasto)
+    saldo    [<prof>] [-d <YYYY|YYYY-MM|YYYY-MM-DD>] [--from <dt>] [--to <dt>] [-t <type>]
+    plot     [timeline|types|html] [<prof>] [-g <d|m|y>] [-k <entrada|saida|all>] [-d <dt>] [--from <dt>] [--to <dt>] [--open]
+    export   [<prof>] [-f <csv|json>] [-o <file>] [--from <dt>] [--to <dt>]
+EOF
+    }
+
+    # --- Internal Helpers ---
+
+    __finance__._log() {
+        local msg="$1" type="${2:-info}"
+        if declare -f __log >/dev/null 2>&1; then
+            __log "$msg" -t "$type" -l finance
+        else
+            [[ "$type" == "error" ]] && echo "finance:error: $msg" >&2 || echo "finance:$type: $msg"
+        fi
+    }
+
+    # Database directory stored under $OMNI/tools/finance
+    __finance__._dir() {
+        local dir="${OMNI:-$HOME/.omni}/tools/finance"
+        mkdir -p "$dir/profiles" 2>/dev/null || true
+        [[ -f "$dir/profiles.db" ]] || touch "$dir/profiles.db"
+        [[ -f "$dir/types.db" ]]    || touch "$dir/types.db"
+        echo "$dir"
+    }
+
+    __finance__._ensure_profile_files() {
+        local prof="$1" dir="$(__finance__._dir)"
+        mkdir -p "$dir/profiles/$prof" 2>/dev/null || true
+        touch "$dir/profiles/$prof/types.db" \
+              "$dir/profiles/$prof/entradas.db" \
+              "$dir/profiles/$prof/gastos.db" \
+              "$dir/profiles/$prof/entradas_rec.db" \
+              "$dir/profiles/$prof/gastos_rec.db"
+    }
+
+    __finance__._default_profile() {
+        local dir="$(__finance__._dir)"
+        [[ -f "$dir/default_profile" ]] && cat "$dir/default_profile"
+    }
+
+    __finance__._resolve_profile() {
+        local prof="$1"
+        [[ -z "$prof" ]] && prof="$(__finance__._default_profile)"
+        echo "$prof"
+    }
+
+    __finance__._profile_exists() {
+        local prof="$1" dir="$(__finance__._dir)"
+        [[ -n "$prof" ]] && grep -qE "^${prof}\|" "$dir/profiles.db" 2>/dev/null
+    }
+
+    __finance__._type_exists() {
+        local t="$1" dir="$(__finance__._dir)"
+        [[ -n "$t" ]] && grep -qxF "$t" "$dir/types.db" 2>/dev/null
+    }
+
+    __finance__._profile_has_type() {
+        local prof="$1" t="$2" dir="$(__finance__._dir)"
+        [[ -f "$dir/profiles/$prof/types.db" ]] && grep -qxF "$t" "$dir/profiles/$prof/types.db" 2>/dev/null
+    }
+
+    __finance__._gen_id() {
+        local seed="$1|$(date +%s%N 2>/dev/null || date +%s)|$RANDOM|$$"
+        if command -v sha256sum >/dev/null 2>&1; then
+            printf "%s" "$seed" | sha256sum | cut -c1-8
+        elif command -v shasum >/dev/null 2>&1; then
+            printf "%s" "$seed" | shasum -a 256 | cut -c1-8
+        elif command -v md5sum >/dev/null 2>&1; then
+            printf "%s" "$seed" | md5sum | cut -c1-8
+        else
+            printf "%04x%04x" "$RANDOM" "$RANDOM"
+        fi
+    }
+
+    __finance__._valid_amount()   { [[ "$1" =~ ^[0-9]+([.][0-9]{1,2})?$ ]]; }
+    __finance__._valid_interval() { [[ "$1" =~ ^[1-9][0-9]*[dmyDMY]$ ]]; }
+
+    __finance__._norm_date() {
+        local input="$1" mode="${2:-point}"
+        if [[ -z "$input" ]]; then
+            date "+%Y-%m-%d %H:%M:%S"
+            return 0
+        fi
+        if [[ "$input" =~ ^[0-9]{4}$ ]]; then
+            [[ "$mode" == "end" ]] && echo "${input}-12-31 23:59:59" || echo "${input}-01-01 00:00:00"
+            return 0
+        fi
+        if [[ "$input" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then
+            if [[ "$mode" == "end" ]]; then
+                local last_day
+                last_day="$(date -d "${input}-01 +1 month -1 day" "+%Y-%m-%d" 2>/dev/null || echo "${input}-31")"
+                echo "${last_day} 23:59:59"
+            else
+                echo "${input}-01 00:00:00"
+            fi
+            return 0
+        fi
+        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            [[ "$mode" == "end" ]] && echo "${input} 23:59:59" || echo "${input} 00:00:00"
+            return 0
+        fi
+        if [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}(:[0-9]{2})?$ ]]; then
+            [[ ${#input} -eq 16 ]] && echo "${input}:00" || echo "$input"
+            return 0
+        fi
+        local parsed
+        parsed="$(date -d "$input" "+%Y-%m-%d %H:%M:%S" 2>/dev/null)"
+        [[ -n "$parsed" ]] && { echo "$parsed"; return 0; }
+        return 1
+    }
+
+    __finance__._parse_date_range() {
+        local d_arg="$1" f_arg="$2" t_arg="$3"
+        RESOLVED_FROM=""
+        RESOLVED_TO=""
+        if [[ -n "$d_arg" ]]; then
+            RESOLVED_FROM="$(__finance__._norm_date "$d_arg" "start")" || return 1
+            RESOLVED_TO="$(__finance__._norm_date "$d_arg" "end")"     || return 1
+        fi
+        [[ -n "$f_arg" ]] && { RESOLVED_FROM="$(__finance__._norm_date "$f_arg" "start")" || return 1; }
+        [[ -n "$t_arg" ]] && { RESOLVED_TO="$(__finance__._norm_date "$t_arg" "end")"     || return 1; }
+        return 0
+    }
+
+    __finance__._stream_records() {
+        local prof="$1" kind="$2" max_bound="$3"
+        local dir="$(__finance__._dir)"
+        __finance__._ensure_profile_files "$prof"
+
+        local db="$dir/profiles/$prof/${kind}s.db"
+        local rec_db="$dir/profiles/$prof/${kind}s_rec.db"
+
+        [[ -s "$db" ]] && cat "$db"
+        [[ ! -s "$rec_db" ]] && return 0
+
+        local now_dt
+        now_dt="$(date "+%Y-%m-%d %H:%M:%S")"
+        local global_cap="$now_dt"
+        [[ -n "$max_bound" && "$max_bound" > "$global_cap" ]] && global_cap="$max_bound"
+
+        while IFS='|' read -r rid rname rtype rval rint rfrom rto rmsg || [[ -n "$rid" ]]; do
+            [[ -z "$rid" ]] && continue
+            local num="${rint%[dmyDMY]}"
+            local unit="${rint: -1}"
+            local step_unit="days"
+            case "${unit,,}" in
+                d) step_unit="days" ;;
+                m) step_unit="months" ;;
+                y) step_unit="years" ;;
+            esac
+
+            local cap="$global_cap"
+            [[ -n "$rto" && "$rto" < "$cap" ]] && cap="$rto"
+
+            local cur_dt="$rfrom"
+            local step_idx=0
+            local disp_msg="[rec:${rname}]"
+            [[ -n "$rmsg" ]] && disp_msg="${disp_msg} ${rmsg}"
+
+            while [[ "$cur_dt" < "$cap" || "$cur_dt" == "$cap" ]]; do
+                local occ_date="${cur_dt%% *}"
+                printf "%s|%s|%s|%s|%s\n" "${rid}@${occ_date}" "$cur_dt" "$rtype" "$rval" "$disp_msg"
+                ((step_idx++))
+                local offset=$(( step_idx * num ))
+                local next_dt
+                next_dt="$(date -d "${rfrom} + ${offset} ${step_unit}" "+%Y-%m-%d %H:%M:%S" 2>/dev/null)"
+                [[ -z "$next_dt" || "$next_dt" == "$cur_dt" ]] && break
+                cur_dt="$next_dt"
+            done
+        done < "$rec_db"
+    }
+
+    # --- 1-3: Profile Management ---
+
+    __finance__.profile.ls() {
+        local dir="$(__finance__._dir)"
+        local def="$(__finance__._default_profile)"
+        [[ ! -s "$dir/profiles.db" ]] && { echo "Nenhum perfil registrado."; return 0; }
+        printf "%-2s %-18s %s\n" "" "PROFILE" "DESCRIPTION"
+        printf "%-2s %-18s %s\n" "--" "------------------" "------------------------------"
+        while IFS='|' read -r name desc || [[ -n "$name" ]]; do
+            [[ -z "$name" ]] && continue
+            local mark=" "
+            [[ "$name" == "$def" ]] && mark="*"
+            printf "%-2s %-18s %s\n" "$mark" "$name" "${desc:--}"
+        done < "$dir/profiles.db"
+    }
+
+    __finance__.profile.new() {
+        local prof="" desc=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -d|--desc)     desc="$2"; shift ;;
+                --desc=*|-d=*) desc="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$prof" ]] && prof="$1" ;;
+            esac
+            shift
+        done
+        [[ -z "$prof" ]] && { __finance__._log "<profile> é obrigatório." error; return 1; }
+        [[ "$prof" =~ [\|[:space:]] ]] && { __finance__._log "Nome inválido '$prof'." error; return 1; }
+        __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' já existe." error; return 1; }
+
+        local dir="$(__finance__._dir)"
+        echo "${prof}|${desc//|/-}" >> "$dir/profiles.db"
+        __finance__._ensure_profile_files "$prof"
+        [[ ! -s "$dir/default_profile" ]] && echo "$prof" > "$dir/default_profile"
+        __finance__._log "Perfil '$prof' criado." success
+    }
+
+    __finance__.profile.rm() {
+        local prof="$1"
+        [[ -z "$prof" ]] && { __finance__._log "<profile> é obrigatório." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+
+        local dir="$(__finance__._dir)"
+        grep -vE "^${prof}\|" "$dir/profiles.db" > "$dir/profiles.db.tmp" 2>/dev/null || true
+        mv "$dir/profiles.db.tmp" "$dir/profiles.db"
+        command rm -rf "$dir/profiles/$prof"
+        [[ "$(__finance__._default_profile)" == "$prof" ]] && command rm -f "$dir/default_profile"
+        __finance__._log "Perfil '$prof' removido." success
+    }
+
+    __finance__.profile.use() {
+        local prof="$1"
+        [[ -z "$prof" ]] && { __finance__._log "<profile> é obrigatório." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+        echo "$prof" > "$(__finance__._dir)/default_profile"
+        __finance__._log "Perfil ativo: '$prof'." success
+    }
+
+    __finance__.profile() {
+        local sub="$1"; shift 2>/dev/null || true
+        case "$sub" in
+            ls)      __finance__.profile.ls "$@" ;;
+            new|add) __finance__.profile.new "$@" ;;
+            rm)      __finance__.profile.rm "$@" ;;
+            use)     __finance__.profile.use "$@" ;;
+            *)       __finance__.__help__; return 1 ;;
+        esac
+    }
+
+    # --- 4-8: Type Management ---
+
+    __finance__.type.ls() {
+        local prof=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$prof" ]] && prof="$1" ;;
+            esac
+            shift
+        done
+        local dir="$(__finance__._dir)"
+        if [[ -n "$prof" ]]; then
+            ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+            local ptypes="$dir/profiles/$prof/types.db"
+            [[ ! -s "$ptypes" ]] && { echo "Nenhum tipo associado ao perfil '$prof'."; return 0; }
+            sort -u "$ptypes"
+        else
+            [[ ! -s "$dir/types.db" ]] && { echo "Nenhum tipo registrado."; return 0; }
+            sort -u "$dir/types.db"
+        fi
+    }
+
+    __finance__.type.new() {
+        local t="$1"
+        [[ -z "$t" ]] && { __finance__._log "<tipo> é obrigatório." error; return 1; }
+        [[ "$t" =~ [\|[:space:]] ]] && { __finance__._log "Tipo inválido '$t'." error; return 1; }
+        __finance__._type_exists "$t" && { __finance__._log "Tipo '$t' já existe." error; return 1; }
+        echo "$t" >> "$(__finance__._dir)/types.db"
+        __finance__._log "Tipo '$t' criado." success
+    }
+
+    __finance__.type.rm() {
+        local t="$1"
+        [[ -z "$t" ]] && { __finance__._log "<tipo> é obrigatório." error; return 1; }
+        ! __finance__._type_exists "$t" && { __finance__._log "Tipo '$t' não encontrado." error; return 1; }
+        local dir="$(__finance__._dir)"
+        grep -vxF "$t" "$dir/types.db" > "$dir/types.db.tmp" 2>/dev/null || true
+        mv "$dir/types.db.tmp" "$dir/types.db"
+        shopt -s nullglob
+        for pfile in "$dir/profiles"/*/types.db; do
+            grep -vxF "$t" "$pfile" > "${pfile}.tmp" 2>/dev/null || true
+            mv "${pfile}.tmp" "$pfile"
+        done
+        shopt -u nullglob
+        __finance__._log "Tipo '$t' removido." success
+    }
+
+    __finance__.type.use() {
+        local t="" prof=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$t" ]] && t="$1" ;;
+            esac
+            shift
+        done
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$t" || -z "$prof" ]] && { __finance__._log "Uso: finance type use <tipo> -p <profile>" error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+        ! __finance__._type_exists "$t" && { __finance__._log "Tipo '$t' não existe." error; return 1; }
+        __finance__._profile_has_type "$prof" "$t" && return 0
+        echo "$t" >> "$(__finance__._dir)/profiles/$prof/types.db"
+        __finance__._log "Tipo '$t' vinculado a '$prof'." success
+    }
+
+    __finance__.type() {
+        local sub="$1"; shift 2>/dev/null || true
+        case "$sub" in
+            ls)      __finance__.type.ls "$@" ;;
+            new|add) __finance__.type.new "$@" ;;
+            rm)      __finance__.type.rm "$@" ;;
+            use)     __finance__.type.use "$@" ;;
+            *)       __finance__.__help__; return 1 ;;
+        esac
+    }
+
+    # --- Recurring Transactions (rec) ---
+
+    __finance__._rec.new() {
+        local kind="$1"; shift
+        local name="" prof="" val="" interval="" from_dt="" to_dt="" t="recorrente" msg=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)       prof="$2"; shift ;;
+                --profile=*|-p=*)   prof="${1#*=}" ;;
+                -v|--value)         val="$2"; shift ;;
+                --value=*|-v=*)     val="${1#*=}" ;;
+                -i|--interval)      interval="$2"; shift ;;
+                --interval=*|-i=*)  interval="${1#*=}" ;;
+                --from)             from_dt="$2"; shift ;;
+                --from=*)           from_dt="${1#*=}" ;;
+                --to)               to_dt="$2"; shift ;;
+                --to=*)             to_dt="${1#*=}" ;;
+                -t|--type)          t="$2"; shift ;;
+                --type=*|-t=*)      t="${1#*=}" ;;
+                -m|--message)       msg="$2"; shift ;;
+                --message=*|-m=*)   msg="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$name" ]] && name="$1" ;;
+            esac
+            shift
+        done
+
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$name" || -z "$prof" || -z "$val" || -z "$interval" ]] && {
+            __finance__._log "Uso: finance $kind rec new <name> -p <prof> -v <val> -i <N><d|m|y> [--from <dt>] [--to <dt>]" error
+            return 1
+        }
+        [[ "$name" =~ [\|[:space:]] ]] && { __finance__._log "Nome inválido '$name'." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+        ! __finance__._valid_amount "$val" && { __finance__._log "Valor inválido '$val'." error; return 1; }
+        ! __finance__._valid_interval "$interval" && { __finance__._log "Intervalo inválido '$interval' (use ex: 15d, 1m, 1y)." error; return 1; }
+
+        local dir="$(__finance__._dir)"
+        __finance__._ensure_profile_files "$prof"
+        if [[ "$t" == "recorrente" ]]; then
+            __finance__._type_exists "recorrente" || echo "recorrente" >> "$dir/types.db"
+            __finance__._profile_has_type "$prof" "recorrente" || echo "recorrente" >> "$dir/profiles/$prof/types.db"
+        elif ! __finance__._profile_has_type "$prof" "$t"; then
+            __finance__._log "Tipo '$t' não vinculado ao perfil '$prof'." error
+            return 1
+        fi
+
+        local norm_from norm_to=""
+        norm_from="$(__finance__._norm_date "$from_dt" "start")" || { __finance__._log "Data --from inválida." error; return 1; }
+        if [[ -n "$to_dt" ]]; then
+            norm_to="$(__finance__._norm_date "$to_dt" "end")" || { __finance__._log "Data --to inválida." error; return 1; }
+            [[ "$norm_to" < "$norm_from" ]] && { __finance__._log "--to anterior a --from." error; return 1; }
+        fi
+
+        local rec_db="$dir/profiles/$prof/${kind}s_rec.db"
+        grep -qE "^[^|]+\|${name}\|" "$rec_db" 2>/dev/null && { __finance__._log "Recorrência '$name' já existe." error; return 1; }
+
+        local id="$(__finance__._gen_id "rec|$kind|$prof|$name|$val|$interval|$norm_from")"
+        local fmt_val="$(LC_ALL=C printf "%.2f" "$val")"
+        echo "${id}|${name}|${t}|${fmt_val}|${interval,,}|${norm_from}|${norm_to}|${msg//|/-}" >> "$rec_db"
+        __finance__._log "Recorrência '$name' ($kind) criada em '$prof' [id: $id | valor: $fmt_val | int: ${interval,,}]" success
+    }
+
+    __finance__._rec.ls() {
+        local kind="$1"; shift
+        local prof=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$prof" ]] && prof="$1" ;;
+            esac
+            shift
+        done
+
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$prof" ]] && { __finance__._log "-p/--profile <profile> é obrigatório." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+
+        local rec_db="$(__finance__._dir)/profiles/$prof/${kind}s_rec.db"
+        [[ ! -s "$rec_db" ]] && { echo "Nenhuma recorrência ($kind) em '$prof'."; return 0; }
+
+        printf "%-10s %-16s %-12s %10s %-6s %-19s %-19s %s\n" "ID" "NAME" "TYPE" "VALUE" "INT" "FROM" "TO" "MESSAGE"
+        printf "%-10s %-16s %-12s %10s %-6s %-19s %-19s %s\n" "----------" "----------------" "------------" "----------" "------" "-------------------" "-------------------" "----------------"
+        while IFS='|' read -r rid rname rtype rval rint rfrom rto rmsg || [[ -n "$rid" ]]; do
+            [[ -z "$rid" ]] && continue
+            printf "%-10s %-16s %-12s %10.2f %-6s %-19s %-19s %s\n" \
+                "$rid" "$rname" "$rtype" "$rval" "$rint" "$rfrom" "${rto:-contínuo}" "${rmsg:--}"
+        done < "$rec_db"
+    }
+
+    __finance__._rec.rm() {
+        local kind="$1"; shift
+        local target="" prof=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$target" ]] && target="$1" ;;
+            esac
+            shift
+        done
+
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$target" || -z "$prof" ]] && { __finance__._log "Uso: finance $kind rec rm <name|id> -p <prof>" error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+
+        local rec_db="$(__finance__._dir)/profiles/$prof/${kind}s_rec.db"
+        if [[ ! -f "$rec_db" ]] || ! grep -qE "^(${target}\|[^|]+|[^|]+\|${target})\|" "$rec_db" 2>/dev/null; then
+            __finance__._log "Recorrência '$target' não encontrada em '$prof'." error
+            return 1
+        fi
+        grep -vE "^(${target}\|[^|]+|[^|]+\|${target})\|" "$rec_db" > "${rec_db}.tmp" 2>/dev/null || true
+        mv "${rec_db}.tmp" "$rec_db"
+        __finance__._log "Recorrência '$target' removida de '$prof'." success
+    }
+
+    __finance__._rec() {
+        local kind="$1" sub="$2"; shift 2 2>/dev/null || true
+        case "$sub" in
+            new|add) __finance__._rec.new "$kind" "$@" ;;
+            ls)      __finance__._rec.ls  "$kind" "$@" ;;
+            rm)      __finance__._rec.rm  "$kind" "$@" ;;
+            *)       __finance__.__help__; return 1 ;;
+        esac
+    }
+
+    # --- 9-12: Record Management ---
+
+    __finance__._record.new() {
+        local kind="$1"; shift
+        local val="" prof="" t="" msg="" dt=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -t|--type)        t="$2"; shift ;;
+                --type=*|-t=*)    t="${1#*=}" ;;
+                -m|--message)     msg="$2"; shift ;;
+                --message=*|-m=*) msg="${1#*=}" ;;
+                -d|--date)        dt="$2"; shift ;;
+                --date=*|-d=*)    dt="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$val" ]] && val="$1" ;;
+            esac
+            shift
+        done
+
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$val" || -z "$prof" || -z "$t" ]] && {
+            __finance__._log "Uso: finance $kind new <valor> -p <prof> -t <type> [-m <msg>] [-d <date>]" error
+            return 1
+        }
+        ! __finance__._valid_amount "$val" && { __finance__._log "Valor inválido '$val'." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+        ! __finance__._profile_has_type "$prof" "$t" && { __finance__._log "Tipo '$t' não vinculado a '$prof'." error; return 1; }
+
+        local norm_dt
+        norm_dt="$(__finance__._norm_date "$dt" "point")" || { __finance__._log "Data inválida: '$dt'." error; return 1; }
+
+        local dir="$(__finance__._dir)"
+        __finance__._ensure_profile_files "$prof"
+        local db="$dir/profiles/$prof/${kind}s.db"
+        local id="$(__finance__._gen_id "$kind|$prof|$val|$t|$msg|$norm_dt")"
+        local fmt_val="$(LC_ALL=C printf "%.2f" "$val")"
+
+        echo "${id}|${norm_dt}|${t}|${fmt_val}|${msg//|/-}" >> "$db"
+        __finance__._log "${kind^} registrada em '$prof' [id: $id | valor: $fmt_val | tipo: $t | data: $norm_dt]" success
+    }
+
+    __finance__._record.rm() {
+        local kind="$1"; shift
+        local id="" prof=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$id" ]] && id="$1" ;;
+            esac
+            shift
+        done
+
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$id" || -z "$prof" ]] && { __finance__._log "Uso: finance $kind rm <id> -p <prof>" error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+
+        local db="$(__finance__._dir)/profiles/$prof/${kind}s.db"
+        if [[ ! -f "$db" ]] || ! grep -qE "^${id}\|" "$db" 2>/dev/null; then
+            __finance__._log "Registro '$id' não encontrado em '$prof'." error
+            return 1
+        fi
+        grep -vE "^${id}\|" "$db" > "${db}.tmp" 2>/dev/null || true
+        mv "${db}.tmp" "$db"
+        __finance__._log "${kind^} '$id' removida de '$prof'." success
+    }
+
+    __finance__._record.ls() {
+        local kind="$1"; shift
+        local prof="" limit=0 date_filter="" from_dt="" to_dt="" f_type="" query=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -l|--limit)       limit="$2"; shift ;;
+                --limit=*|-l=*)   limit="${1#*=}" ;;
+                -d|--date)        date_filter="$2"; shift ;;
+                --date=*|-d=*)    date_filter="${1#*=}" ;;
+                --from)           from_dt="$2"; shift ;;
+                --from=*)         from_dt="${1#*=}" ;;
+                --to)             to_dt="$2"; shift ;;
+                --to=*)           to_dt="${1#*=}" ;;
+                -t|--type)        f_type="$2"; shift ;;
+                --type=*|-t=*)    f_type="${1#*=}" ;;
+                -q|--query)       query="$2"; shift ;;
+                --query=*|-q=*)   query="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$prof" ]] && prof="$1" ;;
+            esac
+            shift
+        done
+
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$prof" ]] && { __finance__._log "-p/--profile <profile> é obrigatório." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+
+        local RESOLVED_FROM="" RESOLVED_TO=""
+        __finance__._parse_date_range "$date_filter" "$from_dt" "$to_dt" || { __finance__._log "Data inválida." error; return 1; }
+
+        local stream
+        stream="$(__finance__._stream_records "$prof" "$kind" "$RESOLVED_TO")"
+        [[ -z "$stream" ]] && { echo "Nenhum registro de $kind em '$prof'."; return 0; }
+
+        printf "%-19s %-19s %-14s %12s  %s\n" "ID" "DATE" "TYPE" "VALUE" "MESSAGE"
+        printf "%-19s %-19s %-14s %12s  %s\n" "-------------------" "-------------------" "--------------" "------------" "------------------------"
+
+        printf "%s\n" "$stream" | sort -t'|' -k2,2r | awk -F'|' \
+            -v limit="$limit" -v from_dt="$RESOLVED_FROM" -v to_dt="$RESOLVED_TO" -v f_type="$f_type" -v query="$query" '
+            BEGIN { count = 0; total = 0.0 }
+            NF >= 4 {
+                id=$1; dt=$2; tp=$3; val=$4; msg=$5
+                if (from_dt != "" && dt < from_dt) next
+                if (to_dt   != "" && dt > to_dt)   next
+                if (f_type  != "" && tp != f_type) next
+                if (query   != "" && index(tolower(msg), tolower(query)) == 0 && index(tolower(id), tolower(query)) == 0) next
+                printf "%-19s %-19s %-14s %12.2f  %s\n", id, dt, tp, val, (msg == "" ? "-" : msg)
+                total += val; count++
+                if (limit > 0 && count >= limit) exit
+            }
+            END {
+                if (count > 0) {
+                    printf "%-19s %-19s %-14s %12s\n", "", "", "------------", "------------"
+                    printf "%-19s %-19s %-14s %12.2f  (%d registros)\n", "", "", "TOTAL:", total, count
+                }
+            }
+        '
+    }
+
+    __finance__.entrada() {
+        local sub="$1"; shift 2>/dev/null || true
+        case "$sub" in
+            new|add)        __finance__._record.new "entrada" "$@" ;;
+            rm)             __finance__._record.rm  "entrada" "$@" ;;
+            ls)             __finance__._record.ls  "entrada" "$@" ;;
+            rec|recorrente) __finance__._rec        "entrada" "$@" ;;
+            *)              __finance__.__help__; return 1 ;;
+        esac
+    }
+
+    __finance__.gasto() {
+        local sub="$1"; shift 2>/dev/null || true
+        case "$sub" in
+            new|add)        __finance__._record.new "gasto" "$@" ;;
+            rm)             __finance__._record.rm  "gasto" "$@" ;;
+            ls)             __finance__._record.ls  "gasto" "$@" ;;
+            rec|recorrente) __finance__._rec        "gasto" "$@" ;;
+            *)              __finance__.__help__; return 1 ;;
+        esac
+    }
+
+    # --- Saldo ---
+
+    __finance__.saldo() {
+        local prof="" date_filter="" from_dt="" to_dt="" f_type=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -d|--date)        date_filter="$2"; shift ;;
+                --date=*|-d=*)    date_filter="${1#*=}" ;;
+                --from)           from_dt="$2"; shift ;;
+                --from=*)         from_dt="${1#*=}" ;;
+                --to)             to_dt="$2"; shift ;;
+                --to=*)           to_dt="${1#*=}" ;;
+                -t|--type)        f_type="$2"; shift ;;
+                --type=*|-t=*)    f_type="${1#*=}" ;;
+                -*) __finance__._log "Flag desconhecida: $1" error; return 1 ;;
+                *)  [[ -z "$prof" ]] && prof="$1" ;;
+            esac
+            shift
+        done
+
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$prof" ]] && { __finance__._log "<profile> é obrigatório." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+
+        local RESOLVED_FROM="" RESOLVED_TO=""
+        __finance__._parse_date_range "$date_filter" "$from_dt" "$to_dt" || { __finance__._log "Data inválida." error; return 1; }
+
+        local stream_in stream_out
+        stream_in="$(__finance__._stream_records "$prof" "entrada" "$RESOLVED_TO")"
+        stream_out="$(__finance__._stream_records "$prof" "gasto" "$RESOLVED_TO")"
+
+        awk -F'|' -v prof="$prof" -v from_dt="$RESOLVED_FROM" -v to_dt="$RESOLVED_TO" -v f_type="$f_type" '
+            BEGIN { sum_in = 0.0; cnt_in = 0; sum_out = 0.0; cnt_out = 0 }
+            NF >= 5 {
+                dt=$3; tp=$4; val=$5 + 0.0
+                if (from_dt != "" && dt < from_dt) next
+                if (to_dt   != "" && dt > to_dt)   next
+                if (f_type  != "" && tp != f_type) next
+                if ($1 == "IN")  { sum_in  += val; cnt_in++;  by_type_in[tp]  += val; types[tp] = 1 }
+                if ($1 == "OUT") { sum_out += val; cnt_out++; by_type_out[tp] += val; types[tp] = 1 }
+            }
+            END {
+                bal = sum_in - sum_out
+                printf "====================================================\n"
+                printf " SALDO FINANCEIRO - PERFIL: %s\n", prof
+                if (from_dt != "" || to_dt != "")
+                    printf " Período: %s até %s\n", (from_dt ? from_dt : "início"), (to_dt ? to_dt : "agora")
+                printf "====================================================\n"
+                printf " (+) Entradas (%3d): %12.2f\n", cnt_in, sum_in
+                printf " (-) Saídas   (%3d): %12.2f\n", cnt_out, sum_out
+                printf "----------------------------------------------------\n"
+                printf " (=) Saldo Líquido : %12.2f\n", bal
+                printf "====================================================\n"
+                if (length(types) > 0) {
+                    printf "\n%-16s %12s %12s %12s\n", "TIPO", "ENTRADAS", "SAÍDAS", "SALDO"
+                    printf "%-16s %12s %12s %12s\n", "----------------", "------------", "------------", "------------"
+                    for (t in types) {
+                        ti = by_type_in[t] + 0.0; to = by_type_out[t] + 0.0
+                        printf "%-16s %12.2f %12.2f %12.2f\n", t, ti, to, (ti - to)
+                    }
+                }
+            }
+        ' <( [[ -n "$stream_in" ]]  && printf "%s\n" "$stream_in"  | sed 's/^/IN|/' ) \
+          <( [[ -n "$stream_out" ]] && printf "%s\n" "$stream_out" | sed 's/^/OUT|/' )
+    }
+
+    # --- Data Visualization (plot / chart / viz) ---
+
+    __finance__.plot() {
+        local mode="timeline"
+        if [[ $# -gt 0 && "$1" != -* ]]; then
+            case "$1" in
+                timeline|types|html) mode="$1"; shift ;;
+            esac
+        fi
+
+        local prof="" gran="m" kind="all" date_filter="" from_dt="" to_dt="" out="" auto_open=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)         prof="$2"; shift ;;
+                --profile=*|-p=*)     prof="${1#*=}" ;;
+                -g|--granularity)     gran="$2"; shift ;;
+                --granularity=*|-g=*) gran="${1#*=}" ;;
+                -k|--kind)            kind="$2"; shift ;;
+                --kind=*|-k=*)        kind="${1#*=}" ;;
+                -d|--date)            date_filter="$2"; shift ;;
+                --date=*|-d=*)        date_filter="${1#*=}" ;;
+                --from)               from_dt="$2"; shift ;;
+                --from=*)             from_dt="${1#*=}" ;;
+                --to)                 to_dt="$2"; shift ;;
+                --to=*)               to_dt="${1#*=}" ;;
+                -o|--output)          out="$2"; shift ;;
+                --output=*|-o=*)      out="${1#*=}" ;;
+                --open)               auto_open=1 ;;
+                -*) __finance__._log "Flag desconhecida em plot: $1" error; return 1 ;;
+                *)  [[ -z "$prof" ]] && prof="$1" ;;
+            esac
+            shift
+        done
+
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$prof" ]] && { __finance__._log "<profile> é obrigatório." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+
+        local RESOLVED_FROM="" RESOLVED_TO=""
+        __finance__._parse_date_range "$date_filter" "$from_dt" "$to_dt" || return 1
+
+        local stream_in stream_out
+        stream_in="$(__finance__._stream_records "$prof" "entrada" "$RESOLVED_TO")"
+        stream_out="$(__finance__._stream_records "$prof" "gasto" "$RESOLVED_TO")"
+
+        case "$mode" in
+            timeline)
+                local key_len=7
+                case "${gran,,}" in
+                    y|year)  key_len=4 ;;
+                    m|month) key_len=7 ;;
+                    d|day)   key_len=10 ;;
+                    *) __finance__._log "Granularidade inválida '$gran' (use d, m ou y)." error; return 1 ;;
+                esac
+
+                awk -F'|' -v prof="$prof" -v key_len="$key_len" -v from_dt="$RESOLVED_FROM" -v to_dt="$RESOLVED_TO" '
+                    function rep(ch, n,    s, i) { s=""; for (i=0; i<n; i++) s = s ch; return s }
+                    BEGIN { G = "\033[32m"; R = "\033[31m"; C = "\033[36m"; B = "\033[1m"; Z = "\033[0m"; max_val = 0.0 }
+                    NF >= 5 {
+                        kind = $1; dt = $3; val = $5 + 0.0
+                        if (from_dt != "" && dt < from_dt) next
+                        if (to_dt   != "" && dt > to_dt)   next
+                        period = substr(dt, 1, key_len); periods[period] = 1
+                        if (kind == "IN")  in_map[period]  += val
+                        if (kind == "OUT") out_map[period] += val
+                    }
+                    END {
+                        n = 0
+                        for (p in periods) {
+                            keys[++n] = p
+                            if (in_map[p]  > max_val) max_val = in_map[p]
+                            if (out_map[p] > max_val) max_val = out_map[p]
+                        }
+                        if (n == 0) { print "Nenhum dado no período."; exit }
+                        for (i = 2; i <= n; i++) {
+                            k = keys[i]; j = i - 1
+                            while (j >= 1 && keys[j] > k) { keys[j+1] = keys[j]; j-- }
+                            keys[j+1] = k
+                        }
+                        width = 28
+                        printf "\n%s================================================================================%s\n", B, Z
+                        printf " %sFLUXO DE CAIXA TEMPORAL - PERFIL: %s%s\n", B, prof, Z
+                        printf "%s================================================================================%s\n", B, Z
+                        printf "%-10s | %-30s | %12s | %12s\n", "PERÍODO", "GRÁFICO (+Entradas / -Saídas)", "LÍQUIDO", "ACUMULADO"
+                        printf "-----------+--------------------------------+--------------+--------------\n"
+                        cum = 0.0
+                        for (i = 1; i <= n; i++) {
+                            p = keys[i]; vi = in_map[p] + 0.0; vo = out_map[p] + 0.0; net = vi - vo; cum += net
+                            bi = (max_val > 0) ? int((vi / max_val) * width + 0.5) : 0
+                            bo = (max_val > 0) ? int((vo / max_val) * width + 0.5) : 0
+                            printf "%-10s | %s+%s%s%s %8.2f\n", p, G, rep("█", bi), Z, rep(" ", width - bi), vi
+                            printf "%-10s | %s-%s%s%s %8.2f | %s%+12.2f%s | %s%+12.2f%s\n", "", R, rep("█", bo), Z, rep(" ", width - bo), vo, (net>=0?G:R), net, Z, (cum>=0?C:R), cum, Z
+                            printf "-----------+--------------------------------+--------------+--------------\n"
+                        }
+                    }
+                ' <( [[ -n "$stream_in" ]]  && printf "%s\n" "$stream_in"  | sed 's/^/IN|/' ) \
+                  <( [[ -n "$stream_out" ]] && printf "%s\n" "$stream_out" | sed 's/^/OUT|/' )
+                ;;
+
+            types)
+                awk -F'|' -v prof="$prof" -v f_kind="${kind,,}" -v from_dt="$RESOLVED_FROM" -v to_dt="$RESOLVED_TO" '
+                    function rep(ch, n,    s, i) { s=""; for (i=0; i<n; i++) s = s ch; return s }
+                    function render_block(title, color, arr, total,    n, t, keys, i, j, k, v, pct, b) {
+                        n = 0; for (t in arr) if (arr[t] > 0) keys[++n] = t
+                        if (n == 0) return
+                        for (i = 2; i <= n; i++) {
+                            k = keys[i]; j = i - 1
+                            while (j >= 1 && arr[keys[j]] < arr[k]) { keys[j+1] = keys[j]; j-- }
+                            keys[j+1] = k
+                        }
+                        printf "\n %s%s (Total: %.2f)%s\n", B, title, total, Z
+                        printf " --------------------------------------------------------------------------\n"
+                        for (i = 1; i <= n; i++) {
+                            t = keys[i]; v = arr[t]; pct = (total > 0) ? (v / total) * 100.0 : 0.0
+                            b = (total > 0) ? int((v / total) * 32 + 0.5) : 0
+                            printf " %-15s [%s%s%s%s] %6.2f%%  %12.2f\n", t, color, rep("█", b), Z, rep("░", 32 - b), pct, v
+                        }
+                    }
+                    BEGIN { G = "\033[32m"; R = "\033[31m"; B = "\033[1m"; Z = "\033[0m"; tot_in = 0.0; tot_out = 0.0 }
+                    NF >= 5 {
+                        row_k = $1; dt = $3; tp = $4; val = $5 + 0.0
+                        if (from_dt != "" && dt < from_dt) next
+                        if (to_dt   != "" && dt > to_dt)   next
+                        if (row_k == "IN")  { by_in[tp]  += val; tot_in  += val }
+                        if (row_k == "OUT") { by_out[tp] += val; tot_out += val }
+                    }
+                    END {
+                        printf "\n%s============================================================================%s\n", B, Z
+                        printf " %sDISTRIBUIÇÃO POR CATEGORIA (TYPE) - PERFIL: %s%s\n", B, prof, Z
+                        printf "%s============================================================================%s\n", B, Z
+                        if (tot_in == 0 && tot_out == 0) { print " Nenhum registro no período."; exit }
+                        if (f_kind == "all" || f_kind ~ /^entrada/) render_block("ENTRADAS POR TIPO", G, by_in, tot_in)
+                        if (f_kind == "all" || f_kind ~ /^(saida|gasto)/) render_block("SAÍDAS / GASTOS POR TIPO", R, by_out, tot_out)
+                        print ""
+                    }
+                ' <( [[ -n "$stream_in" ]]  && printf "%s\n" "$stream_in"  | sed 's/^/IN|/' ) \
+                  <( [[ -n "$stream_out" ]] && printf "%s\n" "$stream_out" | sed 's/^/OUT|/' )
+                ;;
+
+            html)
+                local dir="$(__finance__._dir)"
+                [[ -z "$out" ]] && out="$dir/profiles/$prof/dashboard.html"
+                local json_payload
+                json_payload="$(awk -F'|' -v prof="$prof" -v from_dt="$RESOLVED_FROM" -v to_dt="$RESOLVED_TO" '
+                    BEGIN { tot_in = 0.0; tot_out = 0.0 }
+                    NF >= 5 {
+                        k = $1; dt = $3; tp = $4; val = $5 + 0.0
+                        if (from_dt != "" && dt < from_dt) next
+                        if (to_dt   != "" && dt > to_dt)   next
+                        m = substr(dt, 1, 7); months[m] = 1
+                        if (k == "IN")  { m_in[m]  += val; t_in[tp]  += val; tot_in  += val }
+                        if (k == "OUT") { m_out[m] += val; t_out[tp] += val; tot_out += val }
+                    }
+                    END {
+                        nm = 0; for (m in months) mkeys[++nm] = m
+                        for (i = 2; i <= nm; i++) {
+                            k = mkeys[i]; j = i - 1
+                            while (j >= 1 && mkeys[j] > k) { mkeys[j+1] = mkeys[j]; j-- }
+                            mkeys[j+1] = k
+                        }
+                        printf "{\"profile\":\"%s\",\"tot_in\":%.2f,\"tot_out\":%.2f,\"net\":%.2f,", prof, tot_in, tot_out, (tot_in - tot_out)
+                        printf "\"months\":["; for (i=1; i<=nm; i++) printf "%s\"%s\"", (i>1?",":""), mkeys[i]
+                        printf "],\"m_in\":["; for (i=1; i<=nm; i++) printf "%s%.2f", (i>1?",":""), m_in[mkeys[i]] + 0.0
+                        printf "],\"m_out\":["; for (i=1; i<=nm; i++) printf "%s%.2f", (i>1?",":""), m_out[mkeys[i]] + 0.0
+                        printf "],\"cum\":["; c = 0.0; for (i=1; i<=nm; i++) { c += (m_in[mkeys[i]] - m_out[mkeys[i]]); printf "%s%.2f", (i>1?",":""), c }
+                        printf "],\"types_out\":{"
+                        f = 1; for (t in t_out) { printf "%s\"%s\":%.2f", (f?"":","), t, t_out[t]; f = 0 }
+                        printf "},\"types_in\":{"
+                        f = 1; for (t in t_in)  { printf "%s\"%s\":%.2f", (f?"":","), t, t_in[t];  f = 0 }
+                        printf "}}"
+                    }
+                ' <( [[ -n "$stream_in" ]]  && printf "%s\n" "$stream_in"  | sed 's/^/IN|/' ) \
+                  <( [[ -n "$stream_out" ]] && printf "%s\n" "$stream_out" | sed 's/^/OUT|/' ))"
+
+                cat > "$out" << EOF
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Omni Finance - ${prof}</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 24px; }
+  .card, .panel { background: #1e293b; padding: 20px; border-radius: 12px; border: 1px solid #334155; }
+  .card h3 { margin: 0 0 8px; font-size: 13px; color: #94a3b8; text-transform: uppercase; }
+  .val { font-size: 26px; font-weight: 700; }
+  .in { color: #22c55e; } .out { color: #ef4444; } .net { color: #38bdf8; }
+  .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+</style>
+</head>
+<body>
+  <h1>Omni Finance · <span id="profName"></span></h1>
+  <div class="cards">
+    <div class="card"><h3>Entradas</h3><div class="val in" id="totIn"></div></div>
+    <div class="card"><h3>Saídas</h3><div class="val out" id="totOut"></div></div>
+    <div class="card"><h3>Saldo Líquido</h3><div class="val net" id="totNet"></div></div>
+  </div>
+  <div class="grid">
+    <div class="panel"><canvas id="flowChart"></canvas></div>
+    <div class="panel"><canvas id="typeChart"></canvas></div>
+  </div>
+<script>
+const D = ${json_payload};
+document.getElementById('profName').textContent = D.profile;
+document.getElementById('totIn').textContent  = 'R$ ' + D.tot_in.toFixed(2);
+document.getElementById('totOut').textContent = 'R$ ' + D.tot_out.toFixed(2);
+document.getElementById('totNet').textContent = 'R$ ' + D.net.toFixed(2);
+new Chart(document.getElementById('flowChart'), {
+  type: 'bar',
+  data: { labels: D.months, datasets: [
+    { label: 'Entradas', data: D.m_in, backgroundColor: '#22c55e' },
+    { label: 'Saídas', data: D.m_out, backgroundColor: '#ef4444' },
+    { label: 'Acumulado', data: D.cum, type: 'line', borderColor: '#38bdf8', tension: 0.3 }
+  ]},
+  options: { plugins: { legend: { labels: { color: '#f8fafc' } } }, scales: { x: { ticks: { color: '#94a3b8' } }, y: { ticks: { color: '#94a3b8' } } } }
+});
+new Chart(document.getElementById('typeChart'), {
+  type: 'doughnut',
+  data: { labels: Object.keys(D.types_out), datasets: [{ data: Object.values(D.types_out), backgroundColor: ['#ef4444','#f97316','#eab308','#8b5cf6','#ec4899','#06b6d4'] }] },
+  options: { plugins: { title: { display: true, text: 'Saídas por Tipo', color: '#f8fafc' }, legend: { labels: { color: '#f8fafc' } } } }
+});
+</script>
+</body>
+</html>
+EOF
+                __finance__._log "Dashboard gerado em '$out'." success
+                if (( auto_open )); then
+                    declare -f open >/dev/null 2>&1 && open -- "$out" || xdg-open "$out" >/dev/null 2>&1 &
+                fi
+                ;;
+            *) __finance__._log "Modo inválido '$mode' (use: timeline, types, html)." error; return 1 ;;
+        esac
+    }
+
+    # --- Export ---
+
+    __finance__.export() {
+        local prof="" fmt="csv" out="" from_dt="" to_dt=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -p|--profile)     prof="$2"; shift ;;
+                --profile=*|-p=*) prof="${1#*=}" ;;
+                -f|--format)      fmt="$2"; shift ;;
+                --format=*|-f=*)  fmt="${1#*=}" ;;
+                -o|--output)      out="$2"; shift ;;
+                --output=*|-o=*)  out="${1#*=}" ;;
+                --from)           from_dt="$2"; shift ;;
+                --from=*)         from_dt="${1#*=}" ;;
+                --to)             to_dt="$2"; shift ;;
+                --to=*)           to_dt="${1#*=}" ;;
+                *) [[ -z "$prof" ]] && prof="$1" ;;
+            esac
+            shift
+        done
+        prof="$(__finance__._resolve_profile "$prof")"
+        [[ -z "$prof" ]] && { __finance__._log "-p/--profile <profile> é obrigatório." error; return 1; }
+        ! __finance__._profile_exists "$prof" && { __finance__._log "Perfil '$prof' não encontrado." error; return 1; }
+
+        local RESOLVED_FROM="" RESOLVED_TO=""
+        __finance__._parse_date_range "" "$from_dt" "$to_dt" || return 1
+
+        local stream_in stream_out
+        stream_in="$(__finance__._stream_records "$prof" "entrada" "$RESOLVED_TO")"
+        stream_out="$(__finance__._stream_records "$prof" "gasto" "$RESOLVED_TO")"
+
+        local result
+        result="$(awk -F'|' -v fmt="$fmt" -v from_dt="$RESOLVED_FROM" -v to_dt="$RESOLVED_TO" '
+            BEGIN { if (fmt == "csv") print "kind,id,date,type,value,message"; else if (fmt == "json") print "["; first = 1 }
+            NF >= 5 {
+                kind = $1; id = $2; dt = $3; tp = $4; val = $5; msg = $6
+                if (from_dt != "" && dt < from_dt) next
+                if (to_dt   != "" && dt > to_dt)   next
+                if (fmt == "csv") { gsub(/"/, "\"\"", msg); printf "%s,%s,%s,%s,%.2f,\"%s\"\n", kind, id, dt, tp, val, msg }
+                else if (fmt == "json") {
+                    if (!first) printf ",\n"; first = 0; gsub(/"/, "\\\"", msg)
+                    printf "  {\"kind\":\"%s\",\"id\":\"%s\",\"date\":\"%s\",\"type\":\"%s\",\"value\":%.2f,\"message\":\"%s\"}", kind, id, dt, tp, val, msg
+                }
+            }
+            END { if (fmt == "json") printf "\n]\n" }
+        ' <( [[ -n "$stream_in" ]]  && printf "%s\n" "$stream_in"  | sed 's/^/entrada|/' ) \
+          <( [[ -n "$stream_out" ]] && printf "%s\n" "$stream_out" | sed 's/^/saida|/' ))"
+
+        if [[ -n "$out" ]]; then
+            printf "%s\n" "$result" > "$out"
+            __finance__._log "Exportado para '$out' ($fmt)." success
+        else
+            printf "%s\n" "$result"
+        fi
+    }
+
+    # --- Main Dispatcher ---
+
+    finance() {
+        local cmd="$1"
+        [[ -z "$cmd" || "$cmd" == "-h" || "$cmd" == "--help" ]] && { __finance__.__help__; return 0; }
+        shift
+        case "$cmd" in
+            profile)        __finance__.profile "$@" ;;
+            type)           __finance__.type    "$@" ;;
+            entrada)        __finance__.entrada "$@" ;;
+            gasto|saida)    __finance__.gasto   "$@" ;;
+            saldo|balance)  __finance__.saldo   "$@" ;;
+            plot|chart|viz) __finance__.plot    "$@" ;;
+            export)         __finance__.export  "$@" ;;
+            *) __finance__._log "Comando desconhecido '$cmd'." error; __finance__.__help__; return 1 ;;
+        esac
+    }
+
+    # --- Enhanced Programmable Tab Completion ---
+
+    __finance__.__compl__() {
+        local cur="${COMP_WORDS[COMP_CWORD]}"
+        local prev="${COMP_WORDS[COMP_CWORD-1]}"
+        local dir="$(__finance__._dir)"
+        COMPREPLY=()
+
+        # 1. Extract non-flag positional tokens to know exact command hierarchy regardless of flag placement
+        local -a pos=()
+        local -A used_flags=()
+        local i w skip_next=0
+        for ((i=1; i<COMP_CWORD; i++)); do
+            w="${COMP_WORDS[i]}"
+            if (( skip_next )); then
+                skip_next=0
+                continue
+            fi
+            case "$w" in
+                -p|--profile|-t|--type|-d|--date|--desc|-m|--message|-l|--limit|--from|--to|-v|--value|-i|--interval|-g|--granularity|-k|--kind|-f|--format|-o|--output|-q|--query)
+                    used_flags["$w"]=1
+                    skip_next=1
+                    ;;
+                --*=*|-*=*)
+                    used_flags["${w%%=*}"]=1
+                    ;;
+                -*)
+                    used_flags["$w"]=1
+                    ;;
+                *)
+                    pos+=("$w")
+                    ;;
+            esac
+        done
+
+        local cmd="${pos[0]:-}"
+        local sub="${pos[1]:-}"
+        local sub2="${pos[2]:-}"
+
+        # Helper closures for dynamic data
+        _fin_profiles() { [[ -f "$dir/profiles.db" ]] && cut -d'|' -f1 "$dir/profiles.db"; }
+        _fin_types() {
+            local p="$1"
+            if [[ -n "$p" && -f "$dir/profiles/$p/types.db" ]]; then cat "$dir/profiles/$p/types.db"
+            elif [[ -f "$dir/types.db" ]]; then cat "$dir/types.db"; fi
+        }
+        _fin_active_prof() {
+            local p="" j
+            for ((j=1; j<COMP_CWORD; j++)); do
+                case "${COMP_WORDS[j]}" in
+                    -p|--profile)   p="${COMP_WORDS[j+1]:-}"; break ;;
+                    --profile=*|-p=*) p="${COMP_WORDS[j]#*=}"; break ;;
+                esac
+            done
+            if [[ -z "$p" && ( "$cmd" == "saldo" || "$cmd" == "export" ) && -n "$sub" ]]; then p="$sub"; fi
+            if [[ -z "$p" && "$cmd" == "plot" ]]; then
+                [[ "$sub" =~ ^(timeline|types|html)$ ]] && p="$sub2" || p="$sub"
+            fi
+            [[ -z "$p" ]] && p="$(__finance__._default_profile)"
+            echo "$p"
+        }
+        _fin_dates() {
+            printf "%s\n" "$(date +%Y)" "$(date +%Y-%m)" "$(date +%Y-%m-%d)" "$(date +%Y)-01-01" "$(date +%Y)-12-31"
+        }
+        # Filter out already used flags (both short and long forms)
+        _fin_reply_flags() {
+            local raw_flags="$1" avail=() f
+            for f in $raw_flags; do
+                [[ -z "${used_flags[$f]:-}" ]] && avail+=("$f")
+            done
+            COMPREPLY=( $(compgen -W "${avail[*]}" -- "$cur") )
+        }
+
+        # 2. Support inline --flag=value completion
+        if [[ "$cur" == *=* ]]; then
+            local flag_prefix="${cur%%=*}="
+            local val_cur="${cur#*=}"
+            local p="$(_fin_active_prof)"
+            case "${cur%%=*}" in
+                -p|--profile)     COMPREPLY=( $(compgen -P "$flag_prefix" -W "$(_fin_profiles)" -- "$val_cur") ) ;;
+                -t|--type)        COMPREPLY=( $(compgen -P "$flag_prefix" -W "$(_fin_types "$p")" -- "$val_cur") ) ;;
+                -i|--interval)    COMPREPLY=( $(compgen -P "$flag_prefix" -W "1d 7d 15d 30d 1m 3m 6m 1y" -- "$val_cur") ) ;;
+                -g|--granularity) COMPREPLY=( $(compgen -P "$flag_prefix" -W "d m y" -- "$val_cur") ) ;;
+                -k|--kind)        COMPREPLY=( $(compgen -P "$flag_prefix" -W "all entrada saida" -- "$val_cur") ) ;;
+                -f|--format)      COMPREPLY=( $(compgen -P "$flag_prefix" -W "csv json" -- "$val_cur") ) ;;
+                -l|--limit)       COMPREPLY=( $(compgen -P "$flag_prefix" -W "5 10 20 50 100" -- "$val_cur") ) ;;
+                -d|--date|--from|--to) COMPREPLY=( $(compgen -P "$flag_prefix" -W "$(_fin_dates)" -- "$val_cur") ) ;;
+                -o|--output)      compopt -o default 2>/dev/null ;;
+            esac
+            return 0
+        fi
+
+        # 3. Value completion right after a flag
+        case "$prev" in
+            -p|--profile)          COMPREPLY=( $(compgen -W "$(_fin_profiles)" -- "$cur") ); return 0 ;;
+            -t|--type)             COMPREPLY=( $(compgen -W "$(_fin_types "$(_fin_active_prof)")" -- "$cur") ); return 0 ;;
+            -i|--interval)         COMPREPLY=( $(compgen -W "1d 7d 15d 30d 1m 3m 6m 1y" -- "$cur") ); return 0 ;;
+            -g|--granularity)      COMPREPLY=( $(compgen -W "d m y" -- "$cur") ); return 0 ;;
+            -k|--kind)             COMPREPLY=( $(compgen -W "all entrada saida" -- "$cur") ); return 0 ;;
+            -f|--format)           COMPREPLY=( $(compgen -W "csv json" -- "$cur") ); return 0 ;;
+            -l|--limit)            COMPREPLY=( $(compgen -W "5 10 20 50 100" -- "$cur") ); return 0 ;;
+            -o|--output)           compopt -o default 2>/dev/null; return 0 ;;
+            -d|--date|--from|--to)
+                if [[ "$cmd" != "profile" ]]; then
+                    COMPREPLY=( $(compgen -W "$(_fin_dates)" -- "$cur") )
+                fi
+                return 0 ;;
+            -m|--message|-q|--query|-v|--value|--desc)
+                return 0 ;;
+        esac
+
+        # 4. Top-level command completion
+        if [[ -z "$cmd" ]]; then
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--help -h" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "profile type entrada saida gasto saldo plot export --help" -- "$cur") )
+            fi
+            return 0
+        fi
+
+        # 5. Second-level subcommand completion
+        if [[ -z "$sub" && "$cur" != -* ]]; then
+            case "$cmd" in
+                profile|type)        COMPREPLY=( $(compgen -W "ls new rm use" -- "$cur") ); return 0 ;;
+                entrada|saida|gasto) COMPREPLY=( $(compgen -W "new ls rm rec" -- "$cur") ); return 0 ;;
+                saldo|balance)       COMPREPLY=( $(compgen -W "$(_fin_profiles)" -- "$cur") ); return 0 ;;
+                plot|chart|viz)      COMPREPLY=( $(compgen -W "timeline types html $(_fin_profiles)" -- "$cur") ); return 0 ;;
+                export)              COMPREPLY=( $(compgen -W "$(_fin_profiles)" -- "$cur") ); return 0 ;;
+            esac
+        fi
+
+        # 6. Third-level subcommand completion for 'rec'
+        if [[ ( "$sub" == "rec" || "$sub" == "recorrente" ) && -z "$sub2" && "$cur" != -* ]]; then
+            COMPREPLY=( $(compgen -W "new ls rm" -- "$cur") )
+            return 0
+        fi
+
+        # 7. Context-specific positional arguments & remaining flags
+        case "$cmd:$sub" in
+            profile:new)
+                _fin_reply_flags "-d --desc" ;;
+            profile:rm|profile:use)
+                [[ -z "$sub2" && "$cur" != -* ]] && COMPREPLY=( $(compgen -W "$(_fin_profiles)" -- "$cur") ) ;;
+            type:ls)
+                _fin_reply_flags "-p --profile" ;;
+            type:rm)
+                [[ -z "$sub2" && "$cur" != -* ]] && COMPREPLY=( $(compgen -W "$(_fin_types "")" -- "$cur") ) ;;
+            type:use)
+                if [[ "$cur" == -* ]]; then
+                    _fin_reply_flags "-p --profile"
+                elif [[ -z "$sub2" ]]; then
+                    COMPREPLY=( $(compgen -W "$(_fin_types "")" -- "$cur") )
+                else
+                    _fin_reply_flags "-p --profile"
+                fi ;;
+            entrada:new|saida:new|gasto:new)
+                _fin_reply_flags "-p --profile -t --type -m --message -d --date" ;;
+            entrada:ls|saida:ls|gasto:ls)
+                _fin_reply_flags "-p --profile -l --limit -d --date --from --to -t --type -q --query" ;;
+            entrada:rm|saida:rm|gasto:rm)
+                if [[ "$cur" == -* ]]; then
+                    _fin_reply_flags "-p --profile"
+                elif [[ -z "$sub2" ]]; then
+                    local p="$(_fin_active_prof)"
+                    local db_kind="$cmd"; [[ "$db_kind" == "saida" ]] && db_kind="gasto"
+                    local db="$dir/profiles/$p/${db_kind}s.db"
+                    [[ -f "$db" ]] && COMPREPLY=( $(compgen -W "$(cut -d'|' -f1 "$db")" -- "$cur") )
+                else
+                    _fin_reply_flags "-p --profile"
+                fi ;;
+            entrada:rec|entrada:recorrente|saida:rec|saida:recorrente|gasto:rec|gasto:recorrente)
+                case "$sub2" in
+                    new)
+                        _fin_reply_flags "-p --profile -v --value -i --interval --from --to -t --type -m --message" ;;
+                    ls)
+                        _fin_reply_flags "-p --profile" ;;
+                    rm)
+                        if [[ "$cur" == -* ]]; then
+                            _fin_reply_flags "-p --profile"
+                        elif [[ -z "${pos[3]:-}" ]]; then
+                            local p="$(_fin_active_prof)"
+                            local db_kind="$cmd"; [[ "$db_kind" == "saida" ]] && db_kind="gasto"
+                            local rdb="$dir/profiles/$p/${db_kind}s_rec.db"
+                            [[ -f "$rdb" ]] && COMPREPLY=( $(compgen -W "$(cut -d'|' -f1,2 "$rdb" | tr '|' ' ')" -- "$cur") )
+                        else
+                            _fin_reply_flags "-p --profile"
+                        fi ;;
+                esac ;;
+            saldo:*|balance:*)
+                _fin_reply_flags "-p --profile -d --date --from --to -t --type" ;;
+            plot:*|chart:*|viz:*)
+                if [[ "$cur" == -* ]]; then
+                    _fin_reply_flags "-p --profile -g --granularity -k --kind -d --date --from --to -o --output --open"
+                elif [[ "$sub" =~ ^(timeline|types|html)$ && -z "$sub2" ]]; then
+                    COMPREPLY=( $(compgen -W "$(_fin_profiles)" -- "$cur") )
+                fi ;;
+            export:*)
+                _fin_reply_flags "-p --profile -f --format -o --output --from --to" ;;
+        esac
+    }
+
+    __finance__.__init__() {
+        __compl finance
+        __clean finance
+    }
+}
